@@ -41,6 +41,9 @@ class LevelEdit {
 	}
 
 
+	public inline function hasChanges() return actions.length>0 || fieldActions.length>0;
+
+
 	public function prepare(op:Dynamic) {
 		switch (op.op:String) {
 			case "intgrid": prepareIntGrid(op);
@@ -84,8 +87,16 @@ class LevelEdit {
 			throw 'Cell $cx,$cy is outside of ${level.identifier}: ${li.def.identifier} is ${li.cWid} x ${li.cHei} cells';
 	}
 
-	/** Read `rect` or `cells` **/
+	/** Read `rect`, `rects` or `cells` **/
 	function readCells(li:LayerInstance, op:Dynamic) : Array<{ cx:Int, cy:Int }> {
+		if( op.rects!=null ) {
+			if( !Std.isOfType(op.rects, Array) )
+				throw '"rects" should be an array of [cx,cy,w,h]';
+			var all = [];
+			for( r in (op.rects:Array<Dynamic>) )
+				all = all.concat( readCells(li, { rect:r, border:op.border }) );
+			return all;
+		}
 		if( op.rect!=null ) {
 			var r = readInts(op.rect, 4, "rect");
 			if( r[2]<=0 || r[3]<=0 )
@@ -110,7 +121,7 @@ class LevelEdit {
 			});
 		}
 		else
-			throw "Missing rect or cells";
+			throw "Missing rect, rects or cells";
 	}
 
 	function markCell(li:LayerInstance, cx:Int, cy:Int) {
@@ -160,15 +171,22 @@ class LevelEdit {
 			return;
 		}
 
-		// Text rows
+		readRows( li, op, 0, v->readIntGridValue(li,v), (cx,cy,v)->paintIntGrid(li,cx,cy,v) );
+	}
+
+
+	/** Text rows with a legend: "." is `empty`, and a space leaves the cell untouched **/
+	function readRows<T>(li:LayerInstance, op:Dynamic, empty:T, readValue:Dynamic->T, paint:(cx:Int,cy:Int,v:T)->Void) {
 		var at = readInts(op.at, 2, "at");
-		var values : Map<String,Int> = [ "."=>0 ];
+		var values : Map<String,T> = [ "."=>empty ];
 		if( op.legend!=null )
 			for( k in Reflect.fields(op.legend) ) {
 				if( k.length!=1 || k=="." || k==" " )
 					throw 'Invalid legend key "$k"';
-				values.set( k, readIntGridValue(li, Reflect.field(op.legend,k)) );
+				values.set( k, readValue( Reflect.field(op.legend,k) ) );
 			}
+		if( !Std.isOfType(op.rows, Array) )
+			throw '"rows" should be an array of strings';
 		var rows : Array<String> = op.rows;
 		for( dy in 0...rows.length )
 		for( dx in 0...rows[dy].length ) {
@@ -178,7 +196,7 @@ class LevelEdit {
 			if( !values.exists(char) )
 				throw 'Character "$char" is not in the legend';
 			checkCell(li, at[0]+dx, at[1]+dy);
-			paintIntGrid(li, at[0]+dx, at[1]+dy, values.get(char));
+			paint(at[0]+dx, at[1]+dy, values.get(char));
 		}
 	}
 
@@ -197,6 +215,24 @@ class LevelEdit {
 
 	function prepareTiles(op:Dynamic) {
 		var li = getLayer(op.layer, Tiles);
+		if( op.rows!=null ) {
+			readRows(
+				li, op, { id:-1, flip:0 },
+				v->{
+					var flip = 0;
+					if( Std.isOfType(v, Array) ) {
+						var pair = readInts(v, 2, "legend");
+						v = pair[0];
+						flip = pair[1];
+						if( flip<0 || flip>3 )
+							throw "flip should be 0, 1, 2 or 3";
+					}
+					return { id:readTileId(li, { tile:v }, "tile"), flip:flip };
+				},
+				(cx,cy,t)->paintTile(li, cx, cy, t.id<0 ? null : t.id, t.flip, op.stack==true)
+			);
+			return;
+		}
 		var tileId : Null<Int> = null;
 		if( !Reflect.hasField(op, "tile") )
 			throw "Missing tile (use null to erase)";
@@ -339,6 +375,7 @@ class LevelEdit {
 		var dx = (to[0]-from[0])*g;
 		var dy = (to[1]-from[1])*g;
 
+		var before = actions.length;
 		var copies : Array<{ old:EntityInstance, ei:EntityInstance }> = [];
 		for(ld in lds) {
 			var src = source.getLayerInstance(ld);
@@ -394,6 +431,9 @@ class LevelEdit {
 					}
 			}
 		}
+
+		if( actions.length==before )
+			throw "There is nothing to copy in this region. An entity is in the region if its center is.";
 
 		// Refs between copied entities target the copies
 		var remap = [ for(c in copies) c.old.iid=>c.ei.iid ];
@@ -460,6 +500,10 @@ class LevelEdit {
 		if( ed==null && r==null && onlyLi==null )
 			throw "Missing entity, layer or rect";
 
+		var except = op.except==null ? [] : (op.except:Array<Dynamic>).map( id->{
+			var ei = project.defs.getEntityDef(Std.string(id))!=null ? null : Compact.findEntity(project, id);
+			return ei==null ? Std.string(id) : ei.iid;
+		});
 		var all = [];
 		for(li in level.layerInstances)
 			if( onlyLi==null || li==onlyLi )
@@ -468,7 +512,7 @@ class LevelEdit {
 					var my = (ei.top+ei.bottom)*0.5;
 					if( ( ed==null || ei.defUid==ed.uid ) && !removed.exists(ei.iid)
 						&& ( r==null || mx>=r[0]*g && mx<(r[0]+r[2])*g && my>=r[1]*g && my<(r[1]+r[3])*g )
-						&& !( op.except!=null && ( (op.except:Array<Dynamic>).contains(ei.def.identifier) || (op.except:Array<Dynamic>).contains(ei.iid) ) ) )
+						&& !except.contains(ei.def.identifier) && !except.contains(ei.iid) )
 							all.push(ei);
 				}
 		if( all.length==0 )
@@ -508,13 +552,27 @@ class LevelEdit {
 		if( li==null )
 			throw "No layer accepts "+ed.identifier;
 
+		var places : Array<Dynamic> =
+			op.cells!=null || op.rect!=null || op.rects!=null ? readCells(li,op).map( c->({ cell:[c.cx,c.cy] }:Dynamic) )
+			: op.points!=null ? (op.points:Array<Dynamic>).map( p->{ var p = readInts(p,2,"points"); return ({ x:p[0], y:p[1] }:Dynamic); } )
+			: [op];
+		if( places.length==0 )
+			throw "No position given";
+		if( places.length>1 && Reflect.field(op,"as")!=null )
+			throw "as only works with a single entity";
+		for(place in places)
+			prepareNewEntity(op, ed, li, place);
+	}
+
+
+	function prepareNewEntity(op:Dynamic, ed:data.def.EntityDef, li:LayerInstance, place:Dynamic) {
 		checkMaxCount(ed, li);
 
 		// Not part of the project until it is pushed to the layer
 		var ei = new EntityInstance(project, li, ed.uid, project.generateUniqueId_UUID());
-		var pos = readPosition(op, ei);
+		var pos = readPosition(place, ei);
 		if( pos==null )
-			throw "Missing cell, or x and y";
+			throw "Missing cell, cells, rect, points, or x and y";
 		ei.x = pos.x;
 		ei.y = pos.y;
 		var size = readSize(op, ei);
@@ -565,8 +623,8 @@ class LevelEdit {
 
 
 	function getEntity(iid:Dynamic) : EntityInstance {
-		var ei = iid==null ? null : project.getEntityInstanceByIid(iid);
-		if( ei==null || removed.exists(iid) )
+		var ei = Compact.findEntity(project, iid);
+		if( ei==null || removed.exists(ei.iid) )
 			throw 'Unknown entity iid "$iid"';
 		if( ei._li.level!=level )
 			throw 'This entity is in ${ei._li.level.identifier}, not in ${level.identifier}';
@@ -574,7 +632,27 @@ class LevelEdit {
 	}
 
 
+	/** Same operation for each of `iids`. Returns false if there is only one. **/
+	function eachIid(op:Dynamic, cb:Dynamic->Void) : Bool {
+		if( op.iids==null )
+			return false;
+		if( !Std.isOfType(op.iids, Array) || op.iids.length==0 )
+			throw '"iids" should be an array of iids';
+		for( iid in (op.iids:Array<Dynamic>) ) {
+			var single = Reflect.copy(op);
+			Reflect.deleteField(single, "iids");
+			single.iid = iid;
+			cb(single);
+		}
+		return true;
+	}
+
+
 	function prepareSetEntity(op:Dynamic) {
+		if( op.iids!=null && ( op.cell!=null || op.x!=null || op.y!=null ) )
+			throw "A position can only be given with a single iid";
+		if( eachIid(op, prepareSetEntity) )
+			return;
 		var ei = getEntity(op.iid);
 		var pos = readPosition(op, ei);
 		var size = readSize(op, ei);
@@ -597,6 +675,8 @@ class LevelEdit {
 
 
 	function prepareRemoveEntity(op:Dynamic) {
+		if( eachIid(op, prepareRemoveEntity) )
+			return;
 		var ei = getEntity(op.iid);
 		if( changedEntities.contains(ei) )
 			throw "This entity is also modified by the same call";
@@ -694,7 +774,7 @@ class LevelEdit {
 			if( iid==null )
 				return null;
 			var ref = Std.string(iid);
-			var target = ref.charAt(0)=="$" ? named.get(ref.substr(1)) : project.getEntityInstanceByIid(ref);
+			var target = ref.charAt(0)=="$" ? named.get(ref.substr(1)) : Compact.findEntity(project, ref);
 			if( target==null || removed.exists(target.iid) )
 				throw '${fd.identifier}: unknown entity "$ref"' + ( ref.charAt(0)=="$" ? ". It should be added before being used." : "" );
 			if( !fd.acceptsEntityRefTo(ei, target.def, target._li.level) )
@@ -863,14 +943,26 @@ class LevelEdit {
 	}
 
 
-	public function getWarnings() : Array<String> {
-		var out = [];
+	/** Entities having the same problem are grouped **/
+	public function getWarnings(short:Null<String>->Null<String>) : Array<String> {
+		var iids : Map<String, Array<String>> = new Map();
+		var order = [];
 		for( ei in changedEntities )
 		for( fi in ei.fieldInstances ) {
 			var err = fi.getFirstErrorInValues(ei);
-			if( err!=null )
-				out.push('${ei.def.identifier} ${ei.iid}: field ${fi.def.identifier} has an error: $err');
+			if( err==null )
+				continue;
+			var msg = '${ei.def.identifier}.${fi.def.identifier}: $err';
+			if( !iids.exists(msg) ) {
+				iids.set(msg, []);
+				order.push(msg);
+			}
+			if( !iids.get(msg).contains(ei.iid) )
+				iids.get(msg).push(ei.iid);
 		}
-		return out;
+		return order.map( msg->{
+			var all = iids.get(msg);
+			return '$msg (' + all.slice(0,5).map( iid->short(iid) ).join(", ") + ( all.length>5 ? ', and ${all.length-5} more' : "" ) + ")";
+		});
 	}
 }

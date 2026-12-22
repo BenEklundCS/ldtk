@@ -7,17 +7,16 @@ import js.node.Buffer;
 **/
 @:access(agent.LevelPicture)
 class Pictures {
-	static inline var MAX_SIZE = 1400;
 	static inline var BG = 0x59606c;
 
 	static inline function getProject() return Editor.ME.project;
 
 
 	/** Region is in tileset cells **/
-	public static function tileset(td:data.def.TilesetDef, region:{ cx:Int, cy:Int, wid:Int, hei:Int }) : Buffer {
+	public static function tileset(td:data.def.TilesetDef, region:{ cx:Int, cy:Int, wid:Int, hei:Int }, maxSize:Int) : Buffer {
 		var g = td.tileGridSize;
 		var margin = LevelPicture.MARGIN;
-		var maxScale = (MAX_SIZE-margin) / ( M.imax(region.wid, region.hei)*g );
+		var maxScale = (maxSize-margin) / ( M.imax(region.wid, region.hei)*g );
 		var scale = maxScale>=1 ? M.fmin(6, M.floor(maxScale)) : maxScale;
 
 		var root = new h2d.Object();
@@ -84,8 +83,8 @@ class Pictures {
 
 
 	/** Region is in world pixels **/
-	public static function world(levels:Array<data.Level>, left:Int, top:Int, wid:Int, hei:Int) : Buffer {
-		var scale = M.fmin( 2, MAX_SIZE / M.imax(wid,hei) );
+	public static function world(levels:Array<data.Level>, left:Int, top:Int, wid:Int, hei:Int, maxSize:Int) : Buffer {
+		var scale = M.fmin( 2, maxSize / M.imax(wid,hei) );
 		var root = new h2d.Object();
 		var renders = [];
 		var labels = new h2d.Object();

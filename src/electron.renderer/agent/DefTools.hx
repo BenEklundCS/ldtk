@@ -77,7 +77,7 @@ class DefTools {
 
 	public function read(args:Dynamic) : Dynamic {
 		var id = args.identifier;
-		return switch (args.kind:String) {
+		var json : Dynamic = switch (args.kind:String) {
 			case "entity": getEntity(id).toJson(project);
 			case "field": getField(args.parent, id).toJson();
 			case "enum": getEnum(id).toJson(project);
@@ -95,9 +95,35 @@ class DefTools {
 
 			case "rule_group":
 				var ld = getLayer(args.parent);
-				getGroup(ld, id).toJson(ld);
+				var json : Dynamic = getGroup(ld, id).toJson(ld);
+				var rules = (json.rules:Array<Dynamic>).map(compactRule);
+				json.rules = [];
+				json = Compact.def(json);
+				json.rules = rules;
+				return json;
 
 			case _: throw "Unknown kind: "+args.kind;
+		}
+		return Compact.def(json);
+	}
+
+	/** Without the properties that completeRule() restores **/
+	static function compactRule(rule:Dynamic) : Dynamic {
+		var out : Dynamic = {};
+		var defaults = getRuleDefaults();
+		for(k in Reflect.fields(rule))
+			if( k=="size" || Reflect.hasField(defaults,k) && Reflect.field(rule,k)!=Reflect.field(defaults,k) && ( k!="perlinSeed" || rule.perlinActive ) )
+				Reflect.setField( out, k, Reflect.field(rule,k) );
+		return out;
+	}
+
+	static function getRuleDefaults() : Dynamic {
+		return {
+			uid:null, active:true, size:3, tileRectsIds:[], alpha:1, chance:1, breakOnMatch:true, pattern:[],
+			flipX:false, flipY:false, xModulo:1, yModulo:1, xOffset:0, yOffset:0, tileXOffset:0, tileYOffset:0,
+			tileRandomXMin:0, tileRandomXMax:0, tileRandomYMin:0, tileRandomYMax:0, checker:"None", tileMode:"Single",
+			pivotX:0, pivotY:0, outOfBoundsValue:null, invalidated:false,
+			perlinActive:false, perlinSeed:Std.random(9999999), perlinScale:0.2, perlinOctaves:2,
 		}
 	}
 
@@ -565,13 +591,7 @@ class DefTools {
 		if( td==null )
 			throw 'Set the tileset of ${ld.identifier} first';
 
-		var rule : Dynamic = {
-			uid:null, active:true, size:3, tileRectsIds:[], alpha:1, chance:1, breakOnMatch:true, pattern:[],
-			flipX:false, flipY:false, xModulo:1, yModulo:1, xOffset:0, yOffset:0, tileXOffset:0, tileYOffset:0,
-			tileRandomXMin:0, tileRandomXMax:0, tileRandomYMin:0, tileRandomYMax:0, checker:"None", tileMode:"Single",
-			pivotX:0, pivotY:0, outOfBoundsValue:null, invalidated:false,
-			perlinActive:false, perlinSeed:Std.random(9999999), perlinScale:0.2, perlinOctaves:2,
-		}
+		var rule = getRuleDefaults();
 		for(k in Reflect.fields(given)) {
 			if( !Reflect.hasField(rule,k) )
 				throw 'unknown property "$k"';

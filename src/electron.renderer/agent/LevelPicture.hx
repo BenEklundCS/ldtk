@@ -6,18 +6,19 @@ import js.node.Buffer;
 	Offscreen render of any level, even if it isn't the visible one.
 **/
 class LevelPicture {
-	static inline var MAX_SIZE = 1400;
+	/** Longest side in px. A picture costs about width*height/750 tokens. **/
+	public static inline var DEFAULT_SIZE = 1000;
 	static inline var MAX_SCALE = 4;
 	static inline var MARGIN = 20;
 
 	/** Returns PNG data. Region is in cells of the project default grid. **/
-	public static function render(l:data.Level, region:{ cx:Int, cy:Int, wid:Int, hei:Int }, ?onlyLayerUids:Array<Int>, showGrid:Bool) : Buffer {
+	public static function render(l:data.Level, region:{ cx:Int, cy:Int, wid:Int, hei:Int }, ?onlyLayerUids:Array<Int>, showGrid:Bool, maxSize=DEFAULT_SIZE) : Buffer {
 		var g = Editor.ME.project.defaultGridSize;
 		var pxWid = region.wid*g;
 		var pxHei = region.hei*g;
 		var margin = showGrid ? MARGIN : 0;
 
-		var maxScale = (MAX_SIZE-margin) / M.imax(pxWid, pxHei);
+		var maxScale = (maxSize-margin) / M.imax(pxWid, pxHei);
 		var scale = maxScale>=1 ? M.fmin(MAX_SCALE, M.floor(maxScale)) : maxScale;
 		var texWid = M.ceil(pxWid*scale) + margin;
 		var texHei = M.ceil(pxHei*scale) + margin;
