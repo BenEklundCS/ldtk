@@ -15,6 +15,8 @@ typedef AppSettings = {
 	var useBestGPU : Bool;
 	var startFullScreen: Bool;
 	var autoInstallUpdates : Bool;
+	var agentServer : Bool;
+	var agentServerPort : Int;
 	var colorBlind : Bool;
 	var blurMask : Bool;
 	var navigationKeys : NavigationKeys;
@@ -97,6 +99,8 @@ class Settings {
 			useBestGPU: true,
 			startFullScreen: false,
 			autoInstallUpdates: true,
+			agentServer: false,
+			agentServerPort: 5385,
 			colorBlind: false,
 			blurMask: true,
 			navigationKeys: null,

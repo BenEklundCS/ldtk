@@ -78,6 +78,14 @@ class EditAppSettings extends ui.modal.Dialog {
 		else
 			jUnsupported.show();
 
+		// Agent server
+		var i = Input.linkToHtmlInput(settings.v.agentServer, jForm.find("#agentServer"));
+		i.onChange = ()->{
+			onSettingChanged();
+			App.ME.updateAgentServer();
+		}
+		jForm.find(".agentUrl").text( agent.McpServer.getUrl(settings.v.agentServerPort) );
+
 		// Fullscreen
 		var i = Input.linkToHtmlInput(settings.v.startFullScreen, jForm.find("#startFullScreen"));
 		i.onValueChange = (v)->{

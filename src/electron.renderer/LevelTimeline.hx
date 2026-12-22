@@ -298,6 +298,11 @@ class LevelTimeline {
 		return idx>=0 && idx<STATES_COUNT+EXTRA ? states.get(idx) : null;
 	}
 
+	/** Current state object: comparing it tells if anything was recorded since **/
+	public inline function getCurrentState() : Null<TimelineState> {
+		return getState(curStateIdx);
+	}
+
 	inline function hasState(idx) {
 		return getState(idx)!=null;
 	}

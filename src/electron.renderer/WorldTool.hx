@@ -19,6 +19,8 @@ class WorldTool extends dn.Process {
 	var cursor : h2d.Graphics;
 	var clickedSameLevel = false;
 
+	public inline function isInUse() return clicked || isRectSelecting;
+
 	// Multi-selection
 	public var selectedLevels : Array<data.Level>;
 	var selectionRender : h2d.Graphics;

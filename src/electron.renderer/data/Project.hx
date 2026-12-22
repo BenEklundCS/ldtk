@@ -839,6 +839,12 @@ class Project {
 		return id!=null && imageCache.exists( EMBED_CACHED_IMAGE_PREFIX + Std.string(id) );
 	}
 
+	/** Take over the images already decoded by another instance of this project **/
+	public function takeImagesFrom(other:Project) {
+		imageCache = other.imageCache;
+		other.imageCache = new Map();
+	}
+
 	public function reloadImage(relPath:String) {
 		if( isImageLoaded(relPath) ) {
 			App.LOG.add("cache", 'Reloading cached image $relPath...');

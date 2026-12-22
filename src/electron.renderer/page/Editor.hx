@@ -44,6 +44,12 @@ class Editor extends Page {
 	var invalidatedMouseCoords = true;
 
 	public var needSaving = false;
+
+	/** Levels edited since last save or load **/
+	public var unsavedLevels : Map<Int,Bool> = new Map();
+	/** TRUE if anything other than level contents (definitions, settings, level list...) was edited since last save or load **/
+	public var unsavedProject = false;
+	var projectSync : misc.ProjectSync;
 	public var worldMode(default,null) = false;
 	public var curWorldDepth = 0;
 
@@ -87,6 +93,7 @@ class Editor extends Page {
 		ge.addGlobalListener( onGlobalEvent );
 
 		watcher = new misc.FileWatcher();
+		projectSync = new misc.ProjectSync();
 
 		worldRender = new display.WorldRender();
 		levelRender = new display.LevelRender();
@@ -359,6 +366,8 @@ class Editor extends Page {
 		});
 
 		needSaving = tilesetChanged;
+		unsavedLevels = new Map();
+		unsavedProject = false;
 
 		// Check level caches
 		if( !project.isBackup() ) {
@@ -369,6 +378,67 @@ class Editor extends Page {
 					break;
 				}
 		}
+	}
+
+
+	/**
+		Replace the current project with another version of itself, without losing the current view
+	**/
+	public function replaceProject(p:data.Project) {
+		ui.Modal.closeAll();
+		var oldWorldMode = worldMode;
+		var oldLevelIid = curLevel.iid;
+		var oldLayerDefUid = curLayerDefUid;
+		var oldDepth = curWorldDepth;
+		if( worldMode )
+			setWorldMode(false);
+		var oldX = camera.worldX;
+		var oldY = camera.worldY;
+		var oldZoom = camera.adjustedZoom;
+
+		watcher.reuseWatchesDuring( selectProject.bind(p) );
+		resetTools();
+
+		// Restore view
+		var l = project.getLevelAnywhere(oldLevelIid);
+		if( l!=null ) {
+			if( l!=curLevel ) {
+				curWorldIid = l._world.iid;
+				ge.emit( WorldSelected(l._world) );
+				selectLevel(l);
+			}
+			var ld = project.defs.getLayerDef(oldLayerDefUid);
+			if( ld!=null )
+				selectLayerInstance(l.getLayerInstance(ld), false);
+			if( oldWorldMode ) {
+				setWorldMode(true);
+				selectWorldDepth(oldDepth);
+			}
+			camera.cancelAllAutoMovements();
+			camera.setZoom(oldZoom);
+			camera.setWorldPos(oldX, oldY);
+		}
+	}
+
+
+	/**
+		FALSE while the project can't be safely modified by something else than the user (eg. in the middle of a brush stroke)
+	**/
+	public function canApplyExternalChanges() {
+		return !project.isBackup()
+			&& !ui.ProjectSaver.hasAny()
+			&& !ui.modal.Progress.hasAny()
+			&& !curTool.isRunning()
+			&& !selectionTool.isRunning()
+			&& !worldTool.isInUse()
+			&& ( resizeTool==null || !resizeTool.isRunning() );
+	}
+
+
+	public function getOrCreateLevelTimeline(l:data.Level) : LevelTimeline {
+		if( !levelTimelines.exists(l.uid) )
+			levelTimelines.set( l.uid, new LevelTimeline(l.uid, l._world.iid, true) );
+		return levelTimelines.get(l.uid);
 	}
 
 
@@ -1910,6 +1980,8 @@ class Editor extends Page {
 
 				App.ME.registerRecentProject(project.filePath.full);
 				this.needSaving = false;
+				unsavedLevels = new Map();
+				unsavedProject = false;
 				ge.emit(ProjectSaved);
 				updateTitle();
 			}
@@ -2001,6 +2073,19 @@ class Editor extends Page {
 			case WorldMode(_): false;
 			case GridChanged(_): false;
 			case _: true;
+		}
+	}
+
+	/** TRUE if the event is only about the content of some levels, which is tracked by `unsavedLevels` **/
+	function isLevelContentEvent(e:GlobalEvent) {
+		return switch e {
+			case LastChanceEnded, ProjectSelected, TilesetDefPixelDataCacheRebuilt(_): true;
+			case LevelSettingsChanged(_), LevelResized(_), LevelRestoredFromHistory(_), LevelJsonCacheInvalidated(_), WorldLevelMoved(_): true;
+			case LayerInstanceEditedByTool(_), LayerInstanceChangedGlobally(_), LayerInstanceVisiblityChanged(_): true;
+			case LayerInstancesRestoredFromHistory(_), LayerInstanceTilesetChanged(_): true;
+			case LevelFieldInstanceChanged(_), EntityFieldInstanceChanged(_): true;
+			case EntityInstanceAdded(_), EntityInstanceRemoved(_), EntityInstanceChanged(_): true;
+			case _: false;
 		}
 	}
 
@@ -2240,6 +2325,8 @@ class Editor extends Page {
 
 			case _:
 				needSaving = true;
+				if( !isLevelContentEvent(e) )
+					unsavedProject = true;
 		}
 
 
@@ -2410,7 +2497,8 @@ class Editor extends Page {
 				updateGuide();
 
 			case TilesetImageLoaded(td, init, breaksLevelCache):
-				updateTool();
+				if( !init ) // ProjectSelected does it once for all tilesets
+					updateTool();
 
 			case TilesetMetaDataChanged(td):
 
@@ -2495,6 +2583,8 @@ class Editor extends Page {
 			N.error("Unknown level in invalidateLevelCache()");
 			return;
 		}
+
+		unsavedLevels.set(l.uid, true);
 
 		if( l.hasJsonCache() ) {
 			l.invalidateJsonCache();

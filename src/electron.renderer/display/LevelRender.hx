@@ -119,6 +119,11 @@ class LevelRender extends dn.Process {
 			case ProjectSaved, BeforeProjectSaving:
 
 			case ProjectSelected:
+				// Previous renders could belong to removed layers
+				for(lr in layerRenders)
+					lr.dispose();
+				layerRenders = new Map();
+				layerInvalidations = new Map();
 				renderAll();
 
 			case ExternalEnumsLoaded(anyCriticalChange):
@@ -253,6 +258,12 @@ class LevelRender extends dn.Process {
 
 			case TilesetDefRemoved(td):
 				invalidateAll();
+
+			case TilesetImageLoaded(td, true, _):
+				// Project is being loaded: auto-layer tiles come from the file
+				for(li in editor.curLevel.layerInstances)
+					if( li.isUsingTileset(td) )
+						invalidateLayer(li, li.autoTilesCache==null);
 
 			case TilesetImageLoaded(td, _), TilesetDefChanged(td):
 				for(li in editor.curLevel.layerInstances)
@@ -661,6 +672,12 @@ class LevelRender extends dn.Process {
 			for(l in editor.curLevel.layerInstances)
 				if( l.def.type==AutoLayer && l.def.autoSourceLayerDefUid==li.def.uid )
 					invalidateLayer(l);
+	}
+
+	/** Only redraw the layer: its auto-layer tiles are already up-to-date **/
+	public function invalidateLayerRender(li:data.inst.LayerInstance) {
+		if( !layerInvalidations.exists(li.layerDefUid) )
+			layerInvalidations.set( li.layerDefUid, { evaluateRules:false, left:0, right:li.cWid-1, top:0, bottom:li.cHei-1 } );
 	}
 
 	public inline function invalidateLayerArea(li:data.inst.LayerInstance, left:Int, right:Int, top:Int, bottom:Int, evaluateRules=true) {

@@ -265,6 +265,7 @@ class SelectionTool extends Tool<Int> {
 	}
 
 	/** Return TRUE if not empty **/
+	public inline function getSelectedElements() return group.allElements();
 	public inline function any() return !group.isEmpty();
 
 	/** Return TRUE if empty **/

@@ -1,5 +1,8 @@
 # 1.5.4
 
+- Added an optional agent server (MCP), so AI agents can read, edit and take screenshots of the opened project, live. Enable it in the app settings (F12), then connect with `claude mcp add --transport http ldtk http://127.0.0.1:5385/mcp`
+- The project is now hot-reloaded when its file is modified by another program. Only modified levels are replaced, unsaved changes in other levels are kept, and auto-layers are updated if needed.
+- Fixed slow loading of projects with many tilesets or entities
 - Multi-levels selection in world view (thanks to JeremyFa / https://github.com/jeremyfa)
 - Fixed excessive memory use when loading and saving large projects with external level files (#1172, thanks to GameGuyy / https://github.com/GameGuyy)
 - Fixed super slow function used during Saving phase, which made project saving about... 6 times faster.

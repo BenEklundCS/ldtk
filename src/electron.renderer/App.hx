@@ -46,6 +46,8 @@ class App extends dn.Process {
 	public var keyBindings : Array<KeyBinding> = [];
 	var debugFlags : Map<DebugFlag,Bool> = new Map();
 
+	var agentServer : Null<agent.McpServer>;
+
 	public function new() {
 		super();
 
@@ -153,6 +155,8 @@ class App extends dn.Process {
 
 		// Auto updater
 		initAutoUpdater();
+
+		updateAgentServer();
 
 		// Start
 		delayer.addS( ()->{
@@ -998,6 +1002,16 @@ class App extends dn.Process {
 		}
 	}
 
+
+	/** Start or stop the local agent server, according to app settings **/
+	public function updateAgentServer() {
+		if( agentServer!=null ) {
+			agentServer.dispose();
+			agentServer = null;
+		}
+		if( settings.v.agentServer )
+			agentServer = new agent.McpServer(settings.v.agentServerPort);
+	}
 
 	public function clearRecentProjects() {
 		settings.v.recentProjects = [];

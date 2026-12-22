@@ -5,6 +5,7 @@ class FileWatcher extends dn.Process {
 
 	var all : Array<{ watcher:js.node.fs.FSWatcher, path:String, cb:Void->Void }> = [];
 	var queuedChanges : Map<String, { absPath:String, cb:Void->Bool, retry:Int }> = new Map();
+	var reusables : Null< Map<String, { watcher:js.node.fs.FSWatcher, path:String, cb:Void->Void }> >;
 
 	public function new() {
 		super(Editor.ME);
@@ -12,6 +13,12 @@ class FileWatcher extends dn.Process {
 	}
 
 	public function watch(absFilePath:String, onChange:Void->Void) {
+		if( reusables!=null && reusables.exists(absFilePath) ) {
+			all.push( reusables.get(absFilePath) );
+			reusables.remove(absFilePath);
+			return;
+		}
+
 		if( !NT.fileExists(absFilePath) )
 			return;
 
@@ -94,6 +101,16 @@ class FileWatcher extends dn.Process {
 	override function onDispose() {
 		super.onDispose();
 		clearAllWatches();
+	}
+
+	/** Files watched before and after running `cb` keep the same watcher, because creating hundreds of them is slow **/
+	public function reuseWatchesDuring(cb:Void->Void) {
+		reusables = [ for(w in all) w.path => w ];
+		all = [];
+		cb();
+		for(w in reusables)
+			w.watcher.close();
+		reusables = null;
 	}
 
 	public function clearAllWatches() {
