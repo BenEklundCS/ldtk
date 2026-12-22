@@ -41,12 +41,12 @@ class AgentTools {
 	static var REGION = { type:"array", items:{ type:"integer" }, minItems:4, maxItems:4, description:"[cx, cy, width, height] in cells. Default: whole level." };
 	static var LAYERS = { type:"array", items:{ type:"string" }, description:"Only these layers." };
 
-	static inline function def(name:String, readOnly:Bool, description:String, properties:Dynamic, ?required:Array<String>) : Dynamic {
+	static inline function def(name:String, readOnly:Bool, description:String, properties:Dynamic, ?required:Array<String>, destructive=false) : Dynamic {
 		return {
 			name: name,
 			description: description,
 			inputSchema: { type:"object", properties:properties, required:required==null ? [] : required, additionalProperties:false },
-			annotations: { readOnlyHint:readOnly, destructiveHint:false, openWorldHint:false },
+			annotations: { readOnlyHint:readOnly, destructiveHint:destructive, openWorldHint:false },
 		}
 	}
 
@@ -111,8 +111,27 @@ class AgentTools {
 			},
 			["identifier", "width", "height"]
 		),
+		def("resize_level", false,
+			"Resize a level from its right and bottom edges: existing content keeps its position. Refused if it would overlap another level or cut entities off. Added cells are empty.",
+			{
+				level: LEVEL,
+				width: { type:"integer", description:"In pixels. Default: unchanged" },
+				height: { type:"integer", description:"In pixels. Default: unchanged" },
+			}
+		),
+		def("rename_level", false,
+			"Change the identifier of a level. Its iid and the references to its entities are kept.",
+			{ level:LEVEL, identifier:{ type:"string" } },
+			["level", "identifier"]
+		),
+		def("delete_level", false,
+			"Delete a level and clear the entity refs pointing into it. `undo` can't restore it: only use it when asked.",
+			{ level:LEVEL },
+			["level"],
+			true
+		),
 		def("undo", false,
-			"Undo your last `edit` in a level. Fails if the user changed this level since.",
+			"Undo your last `edit`, `resize_level` or `rename_level` in a level. Fails if the user changed this level since.",
 			{ level:LEVEL }
 		),
 		def("save", false,
@@ -154,6 +173,9 @@ class AgentTools {
 			case "screenshot": _run( ()->[ screenshot(args) ] );
 			case "edit": whenReady( _run.bind(()->edit(args)), _fail );
 			case "create_level": whenReady( _run.bind(()->[ json(createLevel(args)) ]), _fail );
+			case "resize_level": whenReady( _run.bind(()->[ json(resizeLevel(args)) ]), _fail );
+			case "rename_level": whenReady( _run.bind(()->[ json(renameLevel(args)) ]), _fail );
+			case "delete_level": whenReady( _run.bind(()->[ json(deleteLevel(args)) ]), _fail );
 			case "undo": whenReady( _run.bind(()->[ json(undo(args)) ]), _fail );
 			case "show": whenReady( _run.bind(()->[ json(show(args)) ]), _fail );
 			case "save": whenReady( save.bind(()->done([text("Saved")], false), _fail), _fail );
@@ -560,9 +582,7 @@ class AgentTools {
 		var y = isFree ? w.snapWorldGridY(args.worldY, false) : 0;
 		var depth = isInt(args.depth) ? args.depth : 0;
 		if( isFree )
-			for(ol in w.levels)
-				if( ol.worldDepth==depth && x<ol.worldX+ol.pxWid && x+args.width>ol.worldX && y<ol.worldY+ol.pxHei && y+args.height>ol.worldY )
-					throw 'This would overlap ${ol.identifier}, at ${ol.worldX},${ol.worldY} (${ol.pxWid}x${ol.pxHei} px)';
+			checkOverlap(w, x, y, args.width, args.height, depth);
 
 		var l = w.createLevel();
 		l.identifier = id;
@@ -575,6 +595,118 @@ class AgentTools {
 		w.reorganizeWorld();
 		editor.ge.emit( LevelAdded(l) );
 		return { created:l.identifier, iid:l.iid, worldPx:[l.worldX, l.worldY] };
+	}
+
+
+	function checkOverlap(w:data.World, x:Int, y:Int, wid:Int, hei:Int, depth:Int, ?ignore:data.Level) {
+		for(ol in w.levels)
+			if( ol!=ignore && ol.worldDepth==depth && x<ol.worldX+ol.pxWid && x+wid>ol.worldX && y<ol.worldY+ol.pxHei && y+hei>ol.worldY )
+				throw 'This would overlap ${ol.identifier}, at ${ol.worldX},${ol.worldY} (${ol.pxWid}x${ol.pxHei} px)';
+	}
+
+
+	function resizeLevel(args:Dynamic) : Dynamic {
+		var l = getLevel(args);
+		var w = l._world;
+		var wid : Int = args.width==null ? l.pxWid : args.width;
+		var hei : Int = args.height==null ? l.pxHei : args.height;
+		var gridX = w.worldLayout==GridVania ? w.worldGridWidth : project.defaultGridSize;
+		var gridY = w.worldLayout==GridVania ? w.worldGridHeight : project.defaultGridSize;
+		if( !isInt(wid) || !isInt(hei) || wid<gridX || hei<gridY || wid%gridX!=0 || hei%gridY!=0 )
+			throw 'width should be a multiple of $gridX, and height a multiple of $gridY';
+		if( wid==l.pxWid && hei==l.pxHei )
+			throw '${l.identifier} is already $wid x $hei px';
+
+		var isLinear = switch w.worldLayout {
+			case Free, GridVania: false;
+			case LinearHorizontal, LinearVertical: true;
+		}
+		// Levels that already overlap are only a problem if this one grows
+		if( !isLinear && ( wid>l.pxWid || hei>l.pxHei ) )
+			checkOverlap(w, l.worldX, l.worldY, wid, hei, l.worldDepth, l);
+
+		// Level.applyNewBounds() would silently delete them
+		var lost = [];
+		for(li in l.layerInstances)
+		for(ei in li.entityInstances)
+			if( !ei.def.allowOutOfBounds && ( ei.x>=wid || ei.y>=hei ) )
+				lost.push('${ei.def.identifier} ${ei.iid}');
+		if( lost.length>0 )
+			throw 'Nothing was changed. Move or remove these entities first, they would be out of bounds: ' + lost.join(", ");
+
+		var timeline = editor.getOrCreateLevelTimeline(l);
+		var oldNeighbours = l.getNeighboursIids();
+		l.applyNewBounds(0, 0, wid, hei);
+		if( l==editor.curLevel )
+			editor.selectionTool.clear();
+		if( isLinear ) {
+			w.reorganizeWorld();
+			editor.invalidateAllLevelsCache();
+		}
+		editor.ge.emit( LevelResized(l) );
+		timeline.saveFullLevelState();
+		remember(l, timeline.getCurrentState());
+		editor.ge.emit( WorldLevelMoved(l, true, oldNeighbours) );
+		return { resized:l.identifier, px:[l.pxWid, l.pxHei], cells:[ M.ceil(l.pxWid/project.defaultGridSize), M.ceil(l.pxHei/project.defaultGridSize) ] };
+	}
+
+
+	function renameLevel(args:Dynamic) : Dynamic {
+		var l = getLevel(args);
+		var id = data.Project.cleanupIdentifier(args.identifier, project.identifierStyle);
+		if( id==null || !project.isLevelIdentifierUnique(id, l) )
+			throw 'Invalid or already used identifier: ${args.identifier}';
+
+		var timeline = editor.getOrCreateLevelTimeline(l);
+		var old = l.identifier;
+		l.identifier = id;
+		l.useAutoIdentifier = false;
+		editor.ge.emit( LevelSettingsChanged(l) );
+		timeline.saveFullLevelState();
+		remember(l, timeline.getCurrentState());
+		return { renamed:old, identifier:l.identifier };
+	}
+
+
+	function deleteLevel(args:Dynamic) : Dynamic {
+		if( args.level==null )
+			throw "Missing level";
+		var l = getLevel(args);
+		var w = l._world;
+		if( w.levels.length==1 )
+			throw "The last level of a world can't be deleted";
+
+		// World.removeLevel() clears refs to the deleted entities, but not the JSON cache of the levels having them
+		var iids = new Map();
+		for(li in l.layerInstances)
+		for(ei in li.entityInstances)
+			iids.set(ei.iid, true);
+		var cleared : Array<Dynamic> = [];
+		var changedLevels = new Map();
+		for(ow in project.worlds)
+		for(ol in ow.levels)
+			if( ol!=l )
+				for(li in ol.layerInstances)
+				for(ei in li.entityInstances)
+				for(fi in ei.fieldInstances)
+					if( fi.def.type==F_EntityRef )
+						for(i in 0...fi.getArrayLength())
+							if( iids.exists( fi.getEntityRefIid(i) ) ) {
+								cleared.push({ level:ol.identifier, iid:ei.iid, field:fi.def.identifier });
+								changedLevels.set(ol.uid, ol);
+							}
+
+		new ui.LastChance( L.t._('Level ::id:: removed', {id:l.identifier}), project );
+		if( l==editor.curLevel )
+			editor.selectLevel( w.getClosestLevelFrom(l) );
+		for(nl in l.getNeighbours())
+			editor.invalidateLevelCache(nl);
+		w.removeLevel(l);
+		w.reorganizeWorld();
+		for(ol in changedLevels)
+			editor.invalidateLevelCache(ol);
+		editor.ge.emit( LevelRemoved(l) );
+		return { deleted:l.identifier, clearedRefs:cleared };
 	}
 
 
