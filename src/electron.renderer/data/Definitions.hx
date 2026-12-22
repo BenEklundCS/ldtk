@@ -343,6 +343,7 @@ class Definitions {
 
 	public function createEntityDef() : data.def.EntityDef {
 		var ed = new data.def.EntityDef(_project, _project.generateUniqueId_int());
+		ed.color = Const.suggestNiceColor( entities.map(ed->ed.color) );
 		entities.push(ed);
 
 		ed.setPivot( _project.defaultPivotX, _project.defaultPivotY );
