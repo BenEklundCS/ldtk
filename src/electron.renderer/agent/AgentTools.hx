@@ -24,6 +24,10 @@ class AgentTools {
 	/** Last history state written by an agent in each level, to never undo the work of the user **/
 	var lastAgentStates : Map<String, Array<Dynamic>> = new Map();
 
+	var defTools = new DefTools();
+	/** State of each level after an agent undo, as long as redo is possible **/
+	var redoStates : Map<String, Dynamic> = new Map();
+
 	public function new() {}
 
 
@@ -33,6 +37,7 @@ class AgentTools {
 		"Start with `status`. Levels, layers and entities are referenced by identifier. `level` defaults to the level the user is viewing.",
 		"Regions and cells are [cx, cy, width, height] in grid cells, with 0,0 at the top-left of the level. Entity x/y are pixels in the level, at the pivot of the entity.",
 		"Painting an IntGrid layer re-runs auto-layer rules automatically: never paint tiles that rules already generate.",
+		"Look before choosing: `entity_pictures` shows sprites by name, `tileset_picture` shows tile coordinates.",
 		"One `edit` call is all-or-nothing and is a single undo step: group related operations. Pass view:true to get a picture of the result, and check it.",
 	].join("\n");
 
@@ -81,17 +86,24 @@ class AgentTools {
 			"Edit one level. Nothing is applied if any operation is invalid. Operations (field `op`):",
 			"- intgrid: {layer, value, rect:[cx,cy,w,h]} or {layer, value, cells:[[cx,cy],...]} or {layer, at:[cx,cy], rows:[\"##..\"], legend:{\"#\":\"Wall\"}}. value: identifier or number, 0 erases. In rows, '.' erases and a space leaves the cell untouched.",
 			"- tiles: {layer, tile, rect|cells, flip?, stack?}. tile: id in the tileset of the layer, null erases. flip: 1=X, 2=Y, 3=both. stack:true adds above existing tiles.",
+			"  intgrid and tiles: add border:true to only paint the outline of a rect.",
 			"- stamp: {layer, from:[tcx,tcy,w,h], at:[cx,cy], stack?}. Copies a block of the tileset, in tileset cells.",
+			"- fill: {layer, at:[cx,cy], value|tile}. Flood fill of the connected cells having the same content.",
+			"- replace: {layer, from, to, rect?}. from and to are IntGrid values, or tile ids (null: empty).",
+			"- copy: {from:[cx,cy,w,h], to:[cx,cy], fromLevel?, layers?}. Copies cells and entities, and overwrites the destination cells. Entities whose center is in the region get a new iid.",
+			"- move: {from:[cx,cy,w,h], to:[cx,cy], layers?}. Same inside of the level, but the source is emptied and entities keep their iid and refs.",
+			"  fill, replace, copy and move read the level as it was before this call.",
 			"- add_entity: {entity, cell:[cx,cy] or x,y, width?, height?, fields?, layer?, as?}. `cell` places it like a snapped click. `as` names it, so that entity ref fields of the same call can use \"$name\".",
 			"- set_entity: {iid, cell or x,y, width?, height?, fields?}. Only what is given changes.",
 			"- remove_entity: {iid}",
+			"- remove_entities: {entity?, layer?, rect?:[cx,cy,w,h], except?:[identifiers or iids]}. Removes all matching entities.",
 			"fields: {FieldName: value}. Arrays for array fields, \"#rrggbb\" for colors, [cx,cy] for points, [x,y,w,h] px for tiles, target iid for entity refs, null for default.",
 		].join("\n"),
 			{
 				level: LEVEL,
 				ops: { type:"array", minItems:1, items:{
 					type: "object",
-					properties: { op:{ type:"string", "enum":["intgrid","tiles","stamp","add_entity","set_entity","remove_entity"] } },
+					properties: { op:{ type:"string", "enum":["intgrid","tiles","stamp","fill","replace","copy","move","remove_entities","add_entity","set_entity","remove_entity"] } },
 					required: ["op"],
 				} },
 				view: { type:"boolean", description:"Also return a picture of the edited area. Default: false" },
@@ -112,17 +124,134 @@ class AgentTools {
 			["identifier", "width", "height"]
 		),
 		def("resize_level", false,
-			"Resize a level from its right and bottom edges: existing content keeps its position. Refused if it would overlap another level or cut entities off. Added cells are empty.",
+			"Resize a level. Refused if it would overlap another level or cut entities off. Added cells are empty.",
 			{
 				level: LEVEL,
 				width: { type:"integer", description:"In pixels. Default: unchanged" },
 				height: { type:"integer", description:"In pixels. Default: unchanged" },
+				keep: { type:"string", "enum":["top-left","top-right","bottom-left","bottom-right"], description:"Corner that stays in place in the world. Default: top-left, so the level grows to the right and bottom, and cell coordinates don't change." },
 			}
 		),
 		def("rename_level", false,
 			"Change the identifier of a level. Its iid and the references to its entities are kept.",
 			{ level:LEVEL, identifier:{ type:"string" } },
 			["level", "identifier"]
+		),
+		def("duplicate_level", false,
+			"Copy a level with all its content. Entities get new iids, and refs to entities of other levels are cleared.",
+			{
+				level: LEVEL,
+				identifier: { type:"string" },
+				worldX: { type:"integer", description:"In pixels. Required in Free and GridVania worlds" },
+				worldY: { type:"integer", description:"In pixels. Required in Free and GridVania worlds" },
+				depth: { type:"integer", description:"Default: same depth" },
+			},
+			["level", "identifier"]
+		),
+		def("move_level", false,
+			"Move a level in a Free or GridVania world. Refused if it would overlap another level.",
+			{
+				level: LEVEL,
+				worldX: { type:"integer", description:"In pixels. Default: unchanged" },
+				worldY: { type:"integer", description:"In pixels. Default: unchanged" },
+				depth: { type:"integer", description:"Default: unchanged" },
+			},
+			["level"]
+		),
+		def("set_level", false,
+			"Set the custom fields or the background color of a level. Same format of values as `edit`. `undo` doesn't cover it.",
+			{
+				level: LEVEL,
+				fields: { type:"object" },
+				bgColor: { type:["string","null"], description:"#rrggbb, or null for the project default" },
+			},
+			["level"]
+		),
+		def("find_entities", true,
+			"Search placed entities in all levels, with their fields.",
+			{
+				entity: { type:"string", description:"Words that must all be in the identifier or tags" },
+				level: { type:"string", description:"Default: all levels" },
+				field: { type:"string", description:"Only entities having this field" },
+				value: { description:"With field: only this value. null finds empty fields." },
+				refersTo: { type:"string", description:"Only entities having a ref to this iid" },
+				limit: { type:"integer", description:"Default: 100" },
+			}
+		),
+		def("find_cells", true,
+			"Search where an IntGrid value or a tile is used, in all levels.",
+			{
+				layer: { type:"string" },
+				value: { description:"IntGrid value (identifier or number), or tile id" },
+				level: { type:"string", description:"Default: all levels" },
+			},
+			["layer", "value"]
+		),
+		def("check_project", true,
+			"List problems: invalid fields, lost or empty entity refs, out of bounds entities, stacked identical entities, overlapping levels, missing images.",
+			{ level:{ type:"string", description:"Default: all levels" } }
+		),
+		def("entity_pictures", true,
+			"Contact sheet of entity sprites with their identifiers, to choose what to place.",
+			{
+				query: { type:"string", description:"Words that must all be in the identifier or tags. Add | for alternatives: \"bench | pew\"" },
+				entities: { type:"array", items:{ type:"string" }, description:"Exact identifiers, instead of query" },
+				page: { type:"integer", description:"Starts at 0. There are 56 entities per page." },
+			}
+		),
+		def("tileset_picture", true,
+			"Picture of a tileset with cell coordinates. Tile id = cx + cy * cells per row.",
+			{
+				tileset: { type:"string" },
+				region: { type:"array", items:{ type:"integer" }, minItems:4, maxItems:4, description:"[tcx, tcy, width, height] in tileset cells. Default: whole tileset." },
+			},
+			["tileset"]
+		),
+		def("world_picture", true,
+			"Picture of all levels of a world at their position.",
+			{
+				world: { type:"string", description:"Default: current one" },
+				depth: { type:"integer", description:"Default: 0" },
+				region: { type:"array", items:{ type:"integer" }, minItems:4, maxItems:4, description:"[x, y, width, height] in world pixels. Default: all levels." },
+			}
+		),
+		def("read_def", true,
+			"All properties of a definition. For a rule_group, that includes its rules.",
+			{
+				kind: { type:"string", "enum":["entity","field","layer","tileset","enum","rule_group"] },
+				identifier: { type:"string" },
+				parent: { type:"string", description:"Entity of a field (omit it for level fields), or layer of a rule_group" },
+			},
+			["kind", "identifier"]
+		),
+		def("set_def", false, [
+			"Create or change a definition. `props` has the same properties as read_def, and only what is given changes. `undo` doesn't cover definitions, and history of levels can be reset. Specific properties:",
+			"- entity: tileset + tile:[x,y,w,h] px sets the sprite.",
+			"- field: type (only with create) is Int, Float, Bool, String, Text, Color, Point, Path, Tile, EntityRef or Enum.EnumIdentifier. isArray (only with create), default, refEntity:only accept refs to this entity.",
+			"- layer: type (only with create) is IntGrid, Entities, Tiles or AutoLayer. tileset, source:IntGrid layer of an AutoLayer, index:0 is the top one, intGridValues:[{value?,identifier?,color?}] adds or updates values.",
+			"- tileset: image:path, tags, and with create: tileGridSize, padding, spacing.",
+			"- enum: addValues:[], renameValues:{old:new}, tags.",
+			"- rule_group: name, active, isOptional, index, rules. rules replaces all of them, keep the uid of existing ones. A rule needs size (odd), pattern (size*size values, row by row: 0 anything, 5 requires value 5, -5 forbids it, 1000001 requires any value) and tileRectsIds ([[tileId],...]: one is picked randomly). Tiles are updated in all levels.",
+		].join("\n"),
+			{
+				kind: { type:"string", "enum":["entity","field","layer","tileset","enum","rule_group"] },
+				identifier: { type:"string", description:"Existing one, or the new one with create" },
+				parent: { type:"string", description:"Entity of a field (omit it for level fields), or layer of a rule_group" },
+				create: { type:"boolean" },
+				props: { type:"object" },
+			},
+			["kind", "identifier"]
+		),
+		def("delete_def", false,
+			"Delete a definition. Refused if it's used, unless force is true. `undo` can't restore it: only use it when asked.",
+			{
+				kind: { type:"string", "enum":["entity","field","layer","tileset","enum","enum_value","intgrid_value","rule_group"] },
+				identifier: { type:["string","integer"] },
+				parent: { type:"string", description:"Entity of a field (omit it for level fields), enum of an enum_value, layer of an intgrid_value or rule_group" },
+				force: { type:"boolean" },
+			},
+			["kind", "identifier"],
+			true
 		),
 		def("delete_level", false,
 			"Delete a level and clear the entity refs pointing into it. `undo` can't restore it: only use it when asked.",
@@ -131,7 +260,11 @@ class AgentTools {
 			true
 		),
 		def("undo", false,
-			"Undo your last `edit`, `resize_level` or `rename_level` in a level. Fails if the user changed this level since.",
+			"Undo your last `edit`, `resize_level`, `move_level` or `rename_level` in a level. Fails if the user changed this level since.",
+			{ level:LEVEL }
+		),
+		def("redo", false,
+			"Redo what you just undid in a level. Fails if anything changed in it since.",
 			{ level:LEVEL }
 		),
 		def("save", false,
@@ -139,10 +272,11 @@ class AgentTools {
 			{}
 		),
 		def("show", false,
-			"Move the view of the user to a level or a cell. It interrupts them: only use it when asked.",
+			"Move the view of the user to a level, a cell or an entity, which is also selected. It interrupts them: only use it when asked.",
 			{
 				level: LEVEL,
 				cell: { type:"array", items:{ type:"integer" }, minItems:2, maxItems:2 },
+				iid: { type:"string", description:"Entity iid" },
 			}
 		),
 	];
@@ -176,6 +310,19 @@ class AgentTools {
 			case "resize_level": whenReady( _run.bind(()->[ json(resizeLevel(args)) ]), _fail );
 			case "rename_level": whenReady( _run.bind(()->[ json(renameLevel(args)) ]), _fail );
 			case "delete_level": whenReady( _run.bind(()->[ json(deleteLevel(args)) ]), _fail );
+			case "duplicate_level": whenReady( _run.bind(()->[ json(duplicateLevel(args)) ]), _fail );
+			case "move_level": whenReady( _run.bind(()->[ json(moveLevel(args)) ]), _fail );
+			case "set_level": whenReady( _run.bind(()->[ json(setLevel(args)) ]), _fail );
+			case "find_entities": _run( ()->[ json(findEntities(args)) ] );
+			case "find_cells": _run( ()->[ json(findCells(args)) ] );
+			case "check_project": _run( ()->[ json(checkProject(args)) ] );
+			case "entity_pictures": _run( ()->entityPictures(args) );
+			case "tileset_picture": _run( ()->tilesetPicture(args) );
+			case "world_picture": _run( ()->[ worldPicture(args) ] );
+			case "read_def": _run( ()->[ json(defTools.read(args)) ] );
+			case "set_def": whenReady( _run.bind(()->[ json(defTools.set(args)) ]), _fail );
+			case "delete_def": whenReady( _run.bind(()->[ json(defTools.delete(args)) ]), _fail );
+			case "redo": whenReady( _run.bind(()->[ json(redo(args)) ]), _fail );
 			case "undo": whenReady( _run.bind(()->[ json(undo(args)) ]), _fail );
 			case "show": whenReady( _run.bind(()->[ json(show(args)) ]), _fail );
 			case "save": whenReady( save.bind(()->done([text("Saved")], false), _fail), _fail );
@@ -324,15 +471,22 @@ class AgentTools {
 	}
 
 
-	function findDefs(args:Dynamic) : Dynamic {
-		var words = args.query==null ? [] : (args.query:String).toLowerCase().split(" ").filter( w->w.length>0 );
-		function _match(id:String, tags:data.Tags) {
-			var s = ( id + " " + tags.toArray().join(" ") ).toLowerCase();
-			for(w in words)
-				if( s.indexOf(w)<0 )
-					return false;
+	/** All words should be found, in any of the alternatives separated by a "|" **/
+	static function matches(query:Null<String>, id:String, tags:data.Tags) : Bool {
+		if( query==null )
 			return true;
+		var s = ( id + " " + tags.toArray().join(" ") ).toLowerCase();
+		for( alt in query.toLowerCase().split("|") ) {
+			var words = alt.split(" ").filter( w->w.length>0 );
+			if( words.length>0 && words.filter( w->s.indexOf(w)>=0 ).length==words.length )
+				return true;
 		}
+		return StringTools.trim(query)=="";
+	}
+
+
+	function findDefs(args:Dynamic) : Dynamic {
+		inline function _match(id:String, tags:data.Tags) return matches(args.query, id, tags);
 
 		var results : Array<Dynamic> = switch (args.kind:String) {
 			case "entity":
@@ -488,6 +642,207 @@ class AgentTools {
 
 
 
+	/** All levels, or only `args.level` **/
+	function getLevels(args:Dynamic) : Array<data.Level> {
+		return args.level!=null ? [ getLevel(args) ] : [ for(w in project.worlds) for(l in w.levels) l ];
+	}
+
+
+	function findEntities(args:Dynamic) : Dynamic {
+		var limit = isInt(args.limit) ? args.limit : 100;
+		var count = 0;
+		var results : Array<Dynamic> = [];
+		var hasValue = Reflect.hasField(args, "value");
+		for(l in getLevels(args))
+		for(li in l.layerInstances)
+		for(ei in li.entityInstances) {
+			if( !matches(args.entity, ei.def.identifier, ei.def.tags) )
+				continue;
+			var fd = args.field==null ? null : ei.def.getFieldDef( Std.string(args.field) );
+			if( args.field!=null && fd==null )
+				continue;
+			var out = describeEntity(ei);
+			if( fd!=null && hasValue ) {
+				var v : Dynamic = Reflect.field(out.fields, fd.identifier);
+				var values : Array<Dynamic> = Std.isOfType(v, Array) ? v : [v];
+				if( !( args.value==null && values.length==0 ) && !Lambda.exists( values, v->haxe.Json.stringify(v)==haxe.Json.stringify(args.value) ) )
+					continue;
+			}
+			if( args.refersTo!=null ) {
+				var found = false;
+				for(fi in ei.fieldInstances)
+					if( fi.def.type==F_EntityRef )
+						for(i in 0...fi.getArrayLength())
+							if( fi.getEntityRefIid(i)==args.refersTo )
+								found = true;
+				if( !found )
+					continue;
+			}
+			count++;
+			if( results.length<limit ) {
+				out.level = l.identifier;
+				results.push(out);
+			}
+		}
+		return { count:count, results:results };
+	}
+
+
+	function findCells(args:Dynamic) : Dynamic {
+		var ld = defTools.getLayer(args.layer);
+		if( ld.type!=IntGrid && ld.type!=Tiles )
+			throw "Only IntGrid and Tiles layers have cells";
+		var value : Dynamic = args.value;
+		if( ld.type==IntGrid ) {
+			var iv = Lambda.find( getIntGridValues(ld), iv->iv.value==args.value || iv.identifier==args.value );
+			if( iv==null )
+				throw 'Unknown value "${args.value}"';
+			value = iv.value;
+		}
+
+		var results : Array<Dynamic> = [];
+		for(l in getLevels(args)) {
+			var li = l.getLayerInstance(ld);
+			var count = 0;
+			var first = [];
+			var left = li.cWid, top = li.cHei, right = 0, bottom = 0;
+			for(cy in 0...li.cHei)
+			for(cx in 0...li.cWid) {
+				var found = ld.type==IntGrid ? li.getIntGrid(cx,cy)==value : li.hasSpecificGridTile(cx,cy,value);
+				if( !found )
+					continue;
+				count++;
+				if( first.length<20 )
+					first.push([cx,cy]);
+				left = M.imin(left,cx);
+				top = M.imin(top,cy);
+				right = M.imax(right,cx);
+				bottom = M.imax(bottom,cy);
+			}
+			if( count>0 )
+				results.push({ level:l.identifier, count:count, bounds:[left, top, right-left+1, bottom-top+1], firstCells:first });
+		}
+		return { results:results };
+	}
+
+
+	function checkProject(args:Dynamic) : Dynamic {
+		var problems : Array<String> = [];
+		var levels = getLevels(args);
+		for(l in levels) {
+			var known = new Map<String,Bool>();
+			for(li in l.layerInstances)
+			for(ei in li.entityInstances) {
+				var name = '${l.identifier}: ${ei.def.identifier} ${ei.iid}';
+				if( !li.def.isEntityAllowedFromTags(ei) )
+					problems.push('$name is not allowed in ${li.def.identifier}, because of its tags');
+				if( !ei.def.allowOutOfBounds && ( ei.x<0 || ei.y<0 || ei.x>l.pxWid || ei.y>l.pxHei ) )
+					problems.push('$name is out of bounds, at ${ei.x},${ei.y}');
+				var pos = [ei.defUid, ei.x, ei.y, li.layerDefUid].join(",");
+				if( known.exists(pos) )
+					problems.push('$name is stacked on an identical entity, at ${ei.x},${ei.y}');
+				known.set(pos, true);
+				for(fd in ei.def.fieldDefs) {
+					var fi = ei.getFieldInstance(fd, true);
+					var err = fi.getFirstErrorInValues(ei);
+					if( err!=null )
+						problems.push('$name: ${fd.identifier}: $err');
+					else if( fd.type==F_EntityRef && ( fi.getArrayLength()==0 || fi.valueIsNull(0) ) )
+						problems.push('$name: ${fd.identifier} is an empty ref');
+				}
+			}
+			for(fi in l.fieldInstances) {
+				var err = fi.getFirstErrorInValues(null);
+				if( err!=null )
+					problems.push('${l.identifier}: ${fi.def.identifier}: $err');
+			}
+			if( l.bgRelPath!=null && !project.isImageLoaded(l.bgRelPath) )
+				problems.push('${l.identifier}: missing background image ${l.bgRelPath}');
+
+			switch l._world.worldLayout {
+				case Free, GridVania:
+					for(ol in l._world.levels)
+						if( ol!=l && ( args.level!=null || ol.uid>l.uid ) && ol.worldDepth==l.worldDepth && l.overlaps(ol) )
+							problems.push('${l.identifier} overlaps ${ol.identifier}');
+				case LinearHorizontal, LinearVertical:
+			}
+		}
+		if( args.level==null )
+			for(td in project.defs.tilesets)
+				if( td.relPath!=null && !NT.fileExists( project.makeAbsoluteFilePath(td.relPath) ) )
+					problems.push('Tileset ${td.identifier}: missing image ${td.relPath}');
+		return { count:problems.length, problems:problems.slice(0,200) };
+	}
+
+
+	static inline var PICTURES_PER_PAGE = 56;
+
+	function entityPictures(args:Dynamic) : Array<Dynamic> {
+		var all = args.entities==null
+			? project.defs.entities.filter( ed->matches(args.query, ed.identifier, ed.tags) )
+			: (args.entities:Array<Dynamic>).map( id->{
+				var ed = project.defs.getEntityDef( Std.string(id) );
+				if( ed==null )
+					throw 'Unknown entity "$id"';
+				return ed;
+			});
+		var page = isInt(args.page) ? args.page : 0;
+		var shown = all.slice(page*PICTURES_PER_PAGE, (page+1)*PICTURES_PER_PAGE);
+		if( page<0 || shown.length==0 )
+			throw "No entity found";
+		return [
+			json({ count:all.length, page:page, pages:M.ceil(all.length/PICTURES_PER_PAGE) }),
+			image( Pictures.entities(shown) ),
+		];
+	}
+
+
+	function tilesetPicture(args:Dynamic) : Array<Dynamic> {
+		var td = defTools.getTileset(args.tileset);
+		if( !td.isAtlasLoaded() )
+			throw 'The image of ${td.identifier} is missing';
+		var r = args.region==null ? [0, 0, td.cWid, td.cHei] : readInts(args.region, 4, "region");
+		var left = M.imax(0, r[0]);
+		var top = M.imax(0, r[1]);
+		var right = M.imin(td.cWid, r[0]+r[2]);
+		var bottom = M.imin(td.cHei, r[1]+r[3]);
+		if( right<=left || bottom<=top )
+			throw 'Region is outside of ${td.identifier}, which is ${td.cWid} x ${td.cHei} cells';
+		return [
+			json({ tileset:td.identifier, cellsPerRow:td.cWid, rows:td.cHei, gridSize:td.tileGridSize, region:[left, top, right-left, bottom-top] }),
+			image( Pictures.tileset(td, { cx:left, cy:top, wid:right-left, hei:bottom-top }) ),
+		];
+	}
+
+
+	function worldPicture(args:Dynamic) : Dynamic {
+		var w = getWorld(args.world);
+		var depth = isInt(args.depth) ? args.depth : 0;
+		var levels = w.levels.filter( l->l.worldDepth==depth );
+		if( levels.length==0 )
+			throw 'No level at depth $depth';
+		var r : Array<Int>;
+		if( args.region!=null ) {
+			r = readInts(args.region, 4, "region");
+			if( r[2]<=0 || r[3]<=0 )
+				throw "region is empty";
+			levels = levels.filter( l->l.worldX<r[0]+r[2] && l.worldX+l.pxWid>r[0] && l.worldY<r[1]+r[3] && l.worldY+l.pxHei>r[1] );
+		}
+		else {
+			var left = levels[0].worldX, top = levels[0].worldY, right = left, bottom = top;
+			for(l in levels) {
+				left = M.imin(left, l.worldX);
+				top = M.imin(top, l.worldY);
+				right = M.imax(right, l.worldX+l.pxWid);
+				bottom = M.imax(bottom, l.worldY+l.pxHei);
+			}
+			r = [left, top, right-left, bottom-top];
+		}
+		return image( Pictures.world(levels, r[0], r[1], r[2], r[3]) );
+	}
+
+
+
 	/*** EDITING ***********************************************/
 
 	function edit(args:Dynamic) : Array<Dynamic> {
@@ -548,21 +903,45 @@ class AgentTools {
 
 		timeline.undo();
 		editor.ge.onEndOfFrame(); // apply now, because there could be no frame before the next call if the window is hidden
-		editor.worldRender.invalidateLevelRender( getLevel({ level:l.iid }) );
+		afterHistoryChange(l.iid);
+		redoStates.set(l.iid, timeline.getCurrentState());
 		return { undone:l.identifier };
 	}
 
 
+	function redo(args:Dynamic) : Dynamic {
+		var l = getLevel(args);
+		var timeline = editor.getOrCreateLevelTimeline(l);
+		var state = redoStates.get(l.iid);
+		if( state==null || state!=timeline.getCurrentState() || !timeline.redo() )
+			throw 'Nothing to redo in ${l.identifier}';
+		editor.ge.onEndOfFrame();
+		afterHistoryChange(l.iid);
+		redoStates.set(l.iid, timeline.getCurrentState());
+		return { redone:l.identifier };
+	}
+
+	/** The level object was replaced if its size, position or identifier changed **/
+	function afterHistoryChange(iid:String) {
+		var l = getLevel({ level:iid });
+		if( l==editor.curLevel )
+			editor.levelRender.invalidateAll();
+		editor.worldRender.invalidateLevelRender(l);
+	}
+
+
+	function getWorld(id:Dynamic) : data.World {
+		if( id==null )
+			return editor.curWorld;
+		for(w in project.worlds)
+			if( w.identifier==id )
+				return w;
+		throw "Unknown world "+id;
+	}
+
+
 	function createLevel(args:Dynamic) : Dynamic {
-		var w = editor.curWorld;
-		if( args.world!=null ) {
-			w = null;
-			for(ow in project.worlds)
-				if( ow.identifier==args.world )
-					w = ow;
-			if( w==null )
-				throw "Unknown world "+args.world;
-		}
+		var w = getWorld(args.world);
 
 		var id = data.Project.cleanupIdentifier(args.identifier, project.identifierStyle);
 		if( id==null || !project.isLevelIdentifierUnique(id) )
@@ -621,22 +1000,32 @@ class AgentTools {
 			case Free, GridVania: false;
 			case LinearHorizontal, LinearVertical: true;
 		}
+		var keep = args.keep==null ? "top-left" : args.keep;
+		if( !["top-left","top-right","bottom-left","bottom-right"].contains(keep) )
+			throw "Unknown corner "+keep;
+		var left = keep=="top-right" || keep=="bottom-right" ? l.pxWid-wid : 0;
+		var top = keep=="bottom-left" || keep=="bottom-right" ? l.pxHei-hei : 0;
+
 		// Levels that already overlap are only a problem if this one grows
 		if( !isLinear && ( wid>l.pxWid || hei>l.pxHei ) )
-			checkOverlap(w, l.worldX, l.worldY, wid, hei, l.worldDepth, l);
+			checkOverlap(w, l.worldX+left, l.worldY+top, wid, hei, l.worldDepth, l);
 
 		// Level.applyNewBounds() would silently delete them
 		var lost = [];
 		for(li in l.layerInstances)
 		for(ei in li.entityInstances)
-			if( !ei.def.allowOutOfBounds && ( ei.x>=wid || ei.y>=hei ) )
+			if( !ei.def.allowOutOfBounds && ( ei.x<left || ei.y<top || ei.x>=left+wid || ei.y>=top+hei ) )
 				lost.push('${ei.def.identifier} ${ei.iid}');
 		if( lost.length>0 )
 			throw 'Nothing was changed. Move or remove these entities first, they would be out of bounds: ' + lost.join(", ");
 
 		var timeline = editor.getOrCreateLevelTimeline(l);
 		var oldNeighbours = l.getNeighboursIids();
-		l.applyNewBounds(0, 0, wid, hei);
+		if( !isLinear ) {
+			l.worldX += left;
+			l.worldY += top;
+		}
+		l.applyNewBounds(left, top, wid, hei);
 		if( l==editor.curLevel )
 			editor.selectionTool.clear();
 		if( isLinear ) {
@@ -665,6 +1054,115 @@ class AgentTools {
 		timeline.saveFullLevelState();
 		remember(l, timeline.getCurrentState());
 		return { renamed:old, identifier:l.identifier };
+	}
+
+
+	function requireFreeWorld(w:data.World) {
+		switch w.worldLayout {
+			case Free, GridVania:
+			case LinearHorizontal, LinearVertical: throw "Levels have no free position in this world";
+		}
+	}
+
+
+	function duplicateLevel(args:Dynamic) : Dynamic {
+		var l = getLevel(args);
+		var w = l._world;
+		var id = data.Project.cleanupIdentifier(args.identifier, project.identifierStyle);
+		if( id==null || !project.isLevelIdentifierUnique(id) )
+			throw 'Invalid or already used identifier: ${args.identifier}';
+		var isFree = switch w.worldLayout {
+			case Free, GridVania: true;
+			case LinearHorizontal, LinearVertical: false;
+		}
+		var depth = isInt(args.depth) ? args.depth : l.worldDepth;
+		var x = 0;
+		var y = 0;
+		if( isFree ) {
+			if( !isInt(args.worldX) || !isInt(args.worldY) )
+				throw "worldX and worldY are required in this world";
+			x = w.snapWorldGridX(args.worldX, false);
+			y = w.snapWorldGridY(args.worldY, false);
+			checkOverlap(w, x, y, l.pxWid, l.pxHei, depth);
+		}
+
+		var copy = w.duplicateLevel(l);
+		copy.identifier = id;
+		copy.useAutoIdentifier = false;
+		copy.worldX = x;
+		copy.worldY = y;
+		copy.worldDepth = depth;
+		w.reorganizeWorld();
+		editor.ge.emit( LevelAdded(copy) );
+		return { created:copy.identifier, iid:copy.iid, worldPx:[copy.worldX, copy.worldY] };
+	}
+
+
+	function moveLevel(args:Dynamic) : Dynamic {
+		var l = getLevel(args);
+		var w = l._world;
+		requireFreeWorld(w);
+		for( k in ["worldX","worldY","depth"] )
+			if( Reflect.field(args,k)!=null && !isInt(Reflect.field(args,k)) )
+				throw '$k should be an integer';
+		var x = args.worldX==null ? l.worldX : w.snapWorldGridX(args.worldX, false);
+		var y = args.worldY==null ? l.worldY : w.snapWorldGridY(args.worldY, false);
+		var depth = args.depth==null ? l.worldDepth : args.depth;
+		checkOverlap(w, x, y, l.pxWid, l.pxHei, depth, l);
+
+		var timeline = editor.getOrCreateLevelTimeline(l);
+		var oldNeighbours = l.getNeighboursIids();
+		l.worldX = x;
+		l.worldY = y;
+		l.worldDepth = depth;
+		editor.ge.emit( LevelSettingsChanged(l) );
+		editor.ge.emit( WorldLevelMoved(l, true, oldNeighbours) );
+		timeline.saveFullLevelState();
+		remember(l, timeline.getCurrentState());
+		return { moved:l.identifier, worldPx:[l.worldX, l.worldY], depth:l.worldDepth };
+	}
+
+
+	function setLevel(args:Dynamic) : Dynamic {
+		var l = getLevel(args);
+		var changes : Array<Void->Void> = [];
+		if( Reflect.hasField(args, "bgColor") ) {
+			var c : Dynamic = args.bgColor;
+			if( c!=null && !~/^#[0-9a-f]{6}$/i.match(Std.string(c)) )
+				throw "bgColor should be a color like #ff8800, or null";
+			changes.push( ()->@:privateAccess l.bgColor = c==null ? null : dn.legacy.Color.hexToInt(c) );
+		}
+		if( args.fields!=null ) {
+			var e = new LevelEdit(project, l);
+			for( id in Reflect.fields(args.fields) ) {
+				var fd = Lambda.find( project.defs.levelFields, fd->fd.identifier==id );
+				if( fd==null )
+					throw 'Unknown level field "$id". Fields: ' + project.defs.levelFields.map( fd->fd.identifier ).join(", ");
+				var v : Dynamic = Reflect.field(args.fields, id);
+				if( fd.isArray && !Std.isOfType(v, Array) )
+					throw '$id should be an array';
+				var raws = ( fd.isArray ? (v:Array<Dynamic>) : [v] ).map( v->@:privateAccess e.toRawValue(fd, v) );
+				changes.push( ()->{
+					var fi = l.getFieldInstance(fd, true);
+					fi.clearValue();
+					for(i in 0...raws.length) {
+						fi.addArrayValue();
+						fi.parseValue(i, raws[i]);
+					}
+					editor.ge.emit( LevelFieldInstanceChanged(l, fi) );
+				});
+			}
+		}
+		if( changes.length==0 )
+			throw "Nothing to change";
+		for(cb in changes)
+			cb();
+		editor.ge.emit( LevelSettingsChanged(l) );
+		editor.getOrCreateLevelTimeline(l).saveFullLevelState();
+		var fields : Dynamic = {};
+		for(fd in project.defs.levelFields)
+			Reflect.setField( fields, fd.identifier, l.getFieldInstance(fd,true).getFullJsonValue() );
+		return { level:l.identifier, fields:fields };
 	}
 
 
@@ -711,7 +1209,10 @@ class AgentTools {
 
 
 	function show(args:Dynamic) : Dynamic {
-		var l = getLevel(args);
+		var ei = args.iid==null ? null : project.getEntityInstanceByIid(args.iid);
+		if( args.iid!=null && ei==null )
+			throw 'Unknown entity iid "${args.iid}"';
+		var l = ei!=null ? ei._li.level : getLevel(args);
 		if( l!=editor.curLevel || editor.worldMode )
 			editor.selectLevel(l, true);
 		if( args.cell!=null ) {
@@ -719,6 +1220,11 @@ class AgentTools {
 			var g = project.defaultGridSize;
 			editor.camera.scrollTo( l.worldX + (c[0]+0.5)*g, l.worldY + (c[1]+0.5)*g );
 			editor.levelRender.bleepLevelRectPx(c[0]*g, c[1]*g, g, g, 0xffcc00, 2, 0.4);
+		}
+		if( ei!=null ) {
+			editor.selectionTool.select([ Entity(ei._li, ei) ]);
+			editor.camera.scrollTo( l.worldX + (ei.left+ei.right)*0.5, l.worldY + (ei.top+ei.bottom)*0.5 );
+			editor.levelRender.bleepLevelRectPx(ei.left, ei.top, ei.width, ei.height, 0xffcc00, 2, 0.4);
 		}
 		return { viewing:l.identifier };
 	}

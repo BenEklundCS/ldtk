@@ -46,6 +46,11 @@ class LevelEdit {
 			case "intgrid": prepareIntGrid(op);
 			case "tiles": prepareTiles(op);
 			case "stamp": prepareStamp(op);
+			case "fill": prepareFill(op);
+			case "replace": prepareReplace(op);
+			case "copy": prepareCopy(op, false);
+			case "move": prepareCopy(op, true);
+			case "remove_entities": prepareRemoveEntities(op);
 			case "add_entity": prepareAddEntity(op);
 			case "set_entity": prepareSetEntity(op);
 			case "remove_entity": prepareRemoveEntity(op);
@@ -87,7 +92,12 @@ class LevelEdit {
 				throw "rect is empty";
 			checkCell(li, r[0], r[1]);
 			checkCell(li, r[0]+r[2]-1, r[1]+r[3]-1);
-			return [ for(cy in r[1]...r[1]+r[3]) for(cx in r[0]...r[0]+r[2]) { cx:cx, cy:cy } ];
+			return [
+				for(cy in r[1]...r[1]+r[3])
+				for(cx in r[0]...r[0]+r[2])
+				if( op.border!=true || cx==r[0] || cy==r[1] || cx==r[0]+r[2]-1 || cy==r[1]+r[3]-1 )
+					{ cx:cx, cy:cy }
+			];
 		}
 		else if( Std.isOfType(op.cells, Array) ) {
 			var cells : Array<Dynamic> = op.cells;
@@ -221,6 +231,254 @@ class LevelEdit {
 
 
 
+	/*** BULK CELLS ********************************************/
+
+	/** Painting callbacks shared by operations accepting both IntGrid values and tiles **/
+	function getPainter(op:Dynamic, valueField:String, tileField:String) : { li:LayerInstance, value:Int, get:(cx:Int,cy:Int)->Int, paint:(cx:Int,cy:Int,v:Int)->Void } {
+		var ld = op.layer==null ? null : project.defs.getLayerDef(Std.string(op.layer));
+		if( ld==null || ld.type!=IntGrid && ld.type!=Tiles )
+			throw 'Unknown IntGrid or Tiles layer "${op.layer}"';
+		var li = level.getLayerInstance(ld);
+		if( ld.type==IntGrid )
+			return {
+				li: li,
+				value: readIntGridValue(li, Reflect.field(op, valueField)),
+				get: (cx,cy)->li.getIntGrid(cx,cy),
+				paint: (cx,cy,v)->paintIntGrid(li, cx, cy, v),
+			}
+		else
+			return {
+				li: li,
+				value: readTileId(li, op, tileField),
+				get: (cx,cy)->{
+					var t = li.getTopMostGridTile(cx,cy);
+					return t==null ? -1 : t.tileId;
+				},
+				paint: (cx,cy,v)->paintTile(li, cx, cy, v<0 ? null : v, 0, false),
+			}
+	}
+
+	/** -1 is an empty cell **/
+	function readTileId(li:LayerInstance, op:Dynamic, field:String) : Int {
+		if( !Reflect.hasField(op, field) )
+			throw 'Missing $field (null is an empty cell)';
+		var v : Dynamic = Reflect.field(op, field);
+		if( v==null )
+			return -1;
+		var td = requireTileset(li);
+		if( !Std.isOfType(v, Int) || v<0 || v>=td.cWid*td.cHei )
+			throw 'Invalid $field $v: ${td.identifier} has ${td.cWid*td.cHei} tiles';
+		return v;
+	}
+
+	function prepareFill(op:Dynamic) {
+		var p = getPainter(op, "value", "tile");
+		var at = readInts(op.at, 2, "at");
+		checkCell(p.li, at[0], at[1]);
+		var from = p.get(at[0], at[1]);
+		var done = new Map<Int,Bool>();
+		var pending = [ { cx:at[0], cy:at[1] } ];
+		while( pending.length>0 ) {
+			var c = pending.pop();
+			if( !p.li.isValid(c.cx,c.cy) || done.exists( p.li.coordId(c.cx,c.cy) ) || p.get(c.cx,c.cy)!=from )
+				continue;
+			done.set( p.li.coordId(c.cx,c.cy), true );
+			p.paint(c.cx, c.cy, p.value);
+			pending.push({ cx:c.cx-1, cy:c.cy });
+			pending.push({ cx:c.cx+1, cy:c.cy });
+			pending.push({ cx:c.cx, cy:c.cy-1 });
+			pending.push({ cx:c.cx, cy:c.cy+1 });
+		}
+	}
+
+	function prepareReplace(op:Dynamic) {
+		var from = getPainter(op, "from", "from").value;
+		var p = getPainter(op, "to", "to");
+		var r = op.rect==null ? [0, 0, p.li.cWid, p.li.cHei] : readInts(op.rect, 4, "rect");
+		var n = 0;
+		for(cy in r[1]...r[1]+r[3])
+		for(cx in r[0]...r[0]+r[2])
+			if( p.li.isValid(cx,cy) && p.get(cx,cy)==from ) {
+				p.paint(cx, cy, p.value);
+				n++;
+			}
+		if( n==0 )
+			throw "Nothing to replace";
+	}
+
+
+	/** Source is read now, so it isn't affected by the other operations of the same call **/
+	function prepareCopy(op:Dynamic, isMove:Bool) {
+		var source = level;
+		if( op.fromLevel!=null ) {
+			source = null;
+			for(w in project.worlds)
+			for(l in w.levels)
+				if( l.identifier==op.fromLevel || l.iid==op.fromLevel )
+					source = l;
+			if( source==null )
+				throw 'Unknown level "${op.fromLevel}"';
+			if( isMove && source!=level )
+				throw "move only works inside of a level: use copy";
+		}
+
+		var g = project.defaultGridSize;
+		var from = readInts(op.from, 4, "from");
+		var to = readInts(op.to, 2, "to");
+		if( from[2]<=0 || from[3]<=0 || from[0]<0 || from[1]<0 || (from[0]+from[2])*g>source.pxWid || (from[1]+from[3])*g>source.pxHei )
+			throw 'from is empty, or outside of ${source.identifier}';
+		if( to[0]<0 || to[1]<0 || (to[0]+from[2])*g>level.pxWid || (to[1]+from[3])*g>level.pxHei )
+			throw 'The destination is outside of ${level.identifier}';
+
+		var lds = op.layers==null ? project.defs.layers : (op.layers:Array<Dynamic>).map( id->{
+			var ld = project.defs.getLayerDef(Std.string(id));
+			if( ld==null )
+				throw 'Unknown layer "$id"';
+			return ld;
+		});
+		var dx = (to[0]-from[0])*g;
+		var dy = (to[1]-from[1])*g;
+
+		var copies : Array<{ old:EntityInstance, ei:EntityInstance }> = [];
+		for(ld in lds) {
+			var src = source.getLayerInstance(ld);
+			var dst = level.getLayerInstance(ld);
+			switch ld.type {
+				case AutoLayer:
+
+				case IntGrid, Tiles:
+					var lg = ld.gridSize;
+					for( v in [from[0], from[1], from[2], from[3], to[0], to[1]] )
+						if( v*g % lg != 0 )
+							throw '${ld.identifier} has a grid of $lg px: from and to should be aligned with it';
+					var left = Std.int(from[0]*g/lg);
+					var top = Std.int(from[1]*g/lg);
+					var wid = Std.int(from[2]*g/lg);
+					var hei = Std.int(from[3]*g/lg);
+					var toX = Std.int(to[0]*g/lg);
+					var toY = Std.int(to[1]*g/lg);
+					var cells = [ for(cy in 0...hei) for(cx in 0...wid) {
+						cx: cx,
+						cy: cy,
+						value: ld.type==IntGrid ? src.getIntGrid(left+cx, top+cy) : 0,
+						tiles: ld.type==Tiles ? src.getGridTileStack(left+cx, top+cy).map( t->{ id:t.tileId, flips:t.flips } ) : null,
+					}];
+					if( isMove )
+						for(c in cells)
+							if( ld.type==IntGrid )
+								paintIntGrid(src, left+c.cx, top+c.cy, 0);
+							else
+								paintTile(src, left+c.cx, top+c.cy, null, 0, false);
+					for(c in cells) {
+						if( !dst.isValid(toX+c.cx, toY+c.cy) )
+							continue;
+						if( ld.type==IntGrid )
+							paintIntGrid(dst, toX+c.cx, toY+c.cy, c.value);
+						else {
+							paintTile(dst, toX+c.cx, toY+c.cy, null, 0, false);
+							for(t in c.tiles)
+								paintTile(dst, toX+c.cx, toY+c.cy, t.id, t.flips, true);
+						}
+					}
+
+				case Entities:
+					for(ei in src.entityInstances) {
+						var mx = (ei.left+ei.right)*0.5;
+						var my = (ei.top+ei.bottom)*0.5;
+						if( mx<from[0]*g || mx>=(from[0]+from[2])*g || my<from[1]*g || my>=(from[1]+from[3])*g || removed.exists(ei.iid) )
+							continue;
+						if( isMove )
+							moveEntity(ei, dx, dy);
+						else
+							copies.push({ old:ei, ei:copyEntity(ei, dst, dx, dy) });
+					}
+			}
+		}
+
+		// Refs between copied entities target the copies
+		var remap = [ for(c in copies) c.old.iid=>c.ei.iid ];
+		for(c in copies)
+		for(fi in c.ei.fieldInstances)
+			if( fi.def.type==F_EntityRef )
+				for(i in 0...fi.getArrayLength()) {
+					var iid = fi.getEntityRefIid(i);
+					if( iid==null )
+						continue;
+					if( remap.exists(iid) )
+						fi.parseValue(i, remap.get(iid));
+					else if( fi.def.symmetricalRef )
+						fi.parseValue(i, null); // the target only links back to the original
+				}
+	}
+
+
+	function shiftPoints(ei:EntityInstance, dx:Int, dy:Int) {
+		var lg = ei._li.def.gridSize;
+		for(fi in ei.fieldInstances)
+			if( fi.def.type==F_Point )
+				for(i in 0...fi.getArrayLength()) {
+					var pt = fi.getPointGrid(i);
+					if( pt!=null )
+						fi.parseValue( i, (pt.cx+M.round(dx/lg)) + Const.POINT_SEPARATOR + (pt.cy+M.round(dy/lg)) );
+				}
+	}
+
+	function moveEntity(ei:EntityInstance, dx:Int, dy:Int) {
+		changedEntities.push(ei);
+		changedLayers.set(ei._li.layerDefUid, ei._li);
+		extendBounds(ei);
+		actions.push( ()->{
+			ei.x += dx;
+			ei.y += dy;
+			shiftPoints(ei, dx, dy);
+			events.push( EntityInstanceChanged(ei) );
+		});
+	}
+
+	function copyEntity(old:EntityInstance, li:LayerInstance, dx:Int, dy:Int) : EntityInstance {
+		checkMaxCount(old.def, li);
+		var ei = EntityInstance.fromJson( project, li, haxe.Json.parse( haxe.Json.stringify( old.toJson(old._li) ) ) );
+		ei.iid = project.generateUniqueId_UUID();
+		ei.x += dx;
+		ei.y += dy;
+		shiftPoints(ei, dx, dy);
+		pushNewEntity(ei, li, null);
+		return ei;
+	}
+
+
+	function prepareRemoveEntities(op:Dynamic) {
+		var ed = null;
+		if( op.entity!=null ) {
+			ed = project.defs.getEntityDef(Std.string(op.entity));
+			if( ed==null )
+				throw 'Unknown entity "${op.entity}"';
+		}
+		var onlyLi = op.layer==null ? null : getLayer(op.layer, Entities);
+		var g = project.defaultGridSize;
+		var r = op.rect==null ? null : readInts(op.rect, 4, "rect");
+		if( ed==null && r==null && onlyLi==null )
+			throw "Missing entity, layer or rect";
+
+		var all = [];
+		for(li in level.layerInstances)
+			if( onlyLi==null || li==onlyLi )
+				for(ei in li.entityInstances) {
+					var mx = (ei.left+ei.right)*0.5;
+					var my = (ei.top+ei.bottom)*0.5;
+					if( ( ed==null || ei.defUid==ed.uid ) && !removed.exists(ei.iid)
+						&& ( r==null || mx>=r[0]*g && mx<(r[0]+r[2])*g && my>=r[1]*g && my<(r[1]+r[3])*g )
+						&& !( op.except!=null && ( (op.except:Array<Dynamic>).contains(ei.def.identifier) || (op.except:Array<Dynamic>).contains(ei.iid) ) ) )
+							all.push(ei);
+				}
+		if( all.length==0 )
+			throw "No entity to remove";
+		for(ei in all)
+			prepareRemoveEntity({ iid:ei.iid });
+	}
+
+
+
 	/*** ENTITIES **********************************************/
 
 	static function layerAccepts(ld:data.def.LayerDef, ed:data.def.EntityDef) {
@@ -250,18 +508,7 @@ class LevelEdit {
 		if( li==null )
 			throw "No layer accepts "+ed.identifier;
 
-		// Count limit
-		if( ed.maxCount>0 ) {
-			var n = 0;
-			for( ei in project.getAllEntitiesFromLimitScope(li, ed, ed.limitScope) )
-				if( !removed.exists(ei.iid) )
-					n++;
-			for( a in added )
-				if( a.ei.defUid==ed.uid && ( ed.limitScope!=PerLayer || a.ei._li==li ) )
-					n++;
-			if( n>=ed.maxCount )
-				throw 'There can only be ${ed.maxCount} ${ed.identifier} (${ed.limitScope}): move or remove an existing one';
-		}
+		checkMaxCount(ed, li);
 
 		// Not part of the project until it is pushed to the layer
 		var ei = new EntityInstance(project, li, ed.uid, project.generateUniqueId_UUID());
@@ -286,6 +533,26 @@ class LevelEdit {
 		}
 		prepareFields(ei, op.fields);
 
+		pushNewEntity(ei, li, name);
+	}
+
+
+	function checkMaxCount(ed:data.def.EntityDef, li:LayerInstance) {
+		if( ed.maxCount<=0 )
+			return;
+		var n = 0;
+		for( ei in project.getAllEntitiesFromLimitScope(li, ed, ed.limitScope) )
+			if( !removed.exists(ei.iid) )
+				n++;
+		for( a in added )
+			if( a.ei.defUid==ed.uid && ( ed.limitScope!=PerLayer || a.ei._li==li ) )
+				n++;
+		if( n>=ed.maxCount )
+			throw 'There can only be ${ed.maxCount} ${ed.identifier} (${ed.limitScope}): move or remove an existing one';
+	}
+
+
+	function pushNewEntity(ei:EntityInstance, li:LayerInstance, name:Null<String>) {
 		added.push({ ei:ei, name:name });
 		changedEntities.push(ei);
 		changedLayers.set(li.layerDefUid, li);

@@ -27,6 +27,21 @@ class LevelPicture {
 		content.setScale(scale);
 		content.setPosition( margin - region.cx*g*scale, margin - region.cy*g*scale );
 
+		var layerRenders = [];
+		renderContent(l, content, onlyLayerUids, layerRenders);
+
+		if( showGrid )
+			renderGrid(root, region, g*scale);
+
+		var png = capture(root, texWid, texHei, 0x1e2229, layerRenders);
+		for(lr in layerRenders)
+			lr.dispose();
+		return png;
+	}
+
+
+	/** Caller has to dispose `layerRenders` after the capture **/
+	static function renderContent(l:data.Level, content:h2d.Object, onlyLayerUids:Null<Array<Int>>, layerRenders:Array<display.LayerRender>) {
 		// Background
 		var bg = new h2d.Bitmap( h2d.Tile.fromColor(l.getBgColor()), content );
 		bg.scaleX = l.pxWid;
@@ -34,7 +49,6 @@ class LevelPicture {
 		l.createBgTiledTexture(content);
 
 		// Layers
-		var layerRenders = [];
 		l.iterateLayerInstancesBottomToTop( li->{
 			if( onlyLayerUids==null ? !li.visible : !onlyLayerUids.contains(li.layerDefUid) )
 				return;
@@ -53,20 +67,25 @@ class LevelPicture {
 				layerRenders.push(lr);
 			}
 		});
+	}
 
-		if( showGrid )
-			renderGrid(root, region, g*scale);
 
-		var tex = new h3d.mat.Texture(texWid, texHei, [Target]);
-		tex.clear(0x1e2229);
+	static function capture(root:h2d.Object, wid:Int, hei:Int, bg:Int, ?layerRenders:Array<display.LayerRender>) : Buffer {
+		// h2d.Mask clips before updating its own position, so it would be wrong in the first and only frame
+		if( layerRenders!=null )
+			for(lr in layerRenders) {
+				var mask = @:privateAccess lr.mask;
+				if( mask!=null )
+					mask.getAbsPos();
+			}
+
+		var tex = new h3d.mat.Texture(wid, hei, [Target]);
+		tex.clear(bg);
 		root.drawTo(tex);
 		var pixels = tex.capturePixels();
 		var png = encodePng(pixels);
-
 		pixels.dispose();
 		tex.dispose();
-		for(lr in layerRenders)
-			lr.dispose();
 		return png;
 	}
 
